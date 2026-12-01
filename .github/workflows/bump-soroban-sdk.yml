@@ -1,0 +1,83 @@
+name: Bump soroban-sdk Major Version
+
+on:
+  schedule:
+    - cron: '17 22 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+
+  bump-soroban-sdk:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - id: check
+      name: Check for new soroban-sdk major version
+      run: |
+        current=$(sed -n 's/^soroban-sdk = "\(.*\)"$/\1/p' Cargo.toml)
+        latest=$(curl -sSf -A 'rs-soroban-poseidon-ci (https://github.com/stellar/rs-soroban-poseidon)' \
+          https://crates.io/api/v1/crates/soroban-sdk | jq -r '.crate.max_stable_version')
+        if [ -z "$current" ] || [ -z "$latest" ] || [ "$latest" = "null" ]; then
+          echo "Could not determine versions (current='$current', latest='$latest')"
+          exit 1
+        fi
+        echo "Current soroban-sdk: $current, latest: $latest"
+        if [ "${latest%%.*}" -le "${current%%.*}" ]; then
+          echo "No new soroban-sdk major version."
+          exit 0
+        fi
+        version="${latest%%.*}.0.0"
+        branch="release/v$version"
+        if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+          echo "Branch $branch already exists."
+          exit 0
+        fi
+        echo "sdk=$latest" >> "$GITHUB_OUTPUT"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "branch=$branch" >> "$GITHUB_OUTPUT"
+    - if: steps.check.outputs.version
+      name: Update soroban-sdk and version
+      run: |
+        sed -i 's/^soroban-sdk = ".*"$/soroban-sdk = "${{ steps.check.outputs.sdk }}"/' Cargo.toml
+        sed -i '/^\[workspace.package\]$/,/^\[/ s/^version = ".*"$/version = "${{ steps.check.outputs.version }}"/' Cargo.toml
+        rustup update
+        cargo update soroban-sdk
+        git diff
+    - if: steps.check.outputs.version
+      name: Create Pull Request
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SDK: ${{ steps.check.outputs.sdk }}
+        VERSION: ${{ steps.check.outputs.version }}
+        BRANCH: ${{ steps.check.outputs.branch }}
+      run: |
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git checkout -b "$BRANCH"
+        git commit -am "Bump to soroban-sdk v$SDK and version $VERSION"
+        git push origin "$BRANCH"
+        gh pr create --base main --head "$BRANCH" \
+          --title "Bump to soroban-sdk v$SDK and version $VERSION" \
+          --body "### What
+        Bump soroban-sdk to v$SDK and the crate version to $VERSION, creating release branch.
+
+        ### Why
+        Keep in step with soroban-sdk major releases. Triggered by ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}.
+
+        ### Known Limitations
+        - Any code changes needed for the new soroban-sdk must be committed to the \`$BRANCH\` branch.
+        - The \`stellar/stellar-cli\` version pinned in \`.github/workflows/rust.yml\` is not updated automatically.
+        - CI does not run on PRs opened by this workflow. Push a commit to the branch, or close and reopen the PR, to run it.
+
+        ### What is next
+        See the release instructions: https://github.com/stellar/actions/blob/main/README-rust-release.md
+
+        Merge this PR when ready, then create a release: ${{ github.server_url }}/${{ github.repository }}/releases/new?tag=v$VERSION&title=$VERSION"
